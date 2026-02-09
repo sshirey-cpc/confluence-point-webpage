@@ -1,0 +1,10 @@
+# Dependencies
+node_modules/
+
+# Sensitive files - DO NOT COMMIT
+contact-function/service-account-key.json
+*.env
+
+# OS files
+.DS_Store
+.claude/
