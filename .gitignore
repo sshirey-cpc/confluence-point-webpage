@@ -8,3 +8,12 @@ contact-function/service-account-key.json
 # OS files
 .DS_Store
 .claude/
+
+# Security - baseline patterns (added by infrastructure-audit)
+.env
+.env.*
+credentials.json
+*.key
+*.pem
+service-account*.json
+*-key.json
