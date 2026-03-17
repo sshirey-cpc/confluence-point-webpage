@@ -14,21 +14,61 @@ const SENDER_EMAIL = 'sshirey@confluencepointconsulting.com';
 const BQ_DATASET = 'contact_forms';
 const BQ_TABLE = 'submissions';
 
-async function sendEmail(formData) {
-  // Load service account credentials
-  const credentials = require('./service-account-key.json');
+// Rate limit: max 1 submission per email per 5 minutes
+const RATE_LIMIT_MINUTES = 5;
 
-  // Create JWT client with domain-wide delegation
-  const auth = new google.auth.JWT({
+// Field length limits
+const FIELD_LIMITS = {
+  firstName: 100,
+  lastName: 100,
+  email: 254,
+  subject: 200,
+  message: 5000
+};
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function stripHtmlTags(str) {
+  return str.replace(/<[^>]*>/g, '');
+}
+
+function sanitizeField(value, maxLength) {
+  if (typeof value !== 'string') return '';
+  return stripHtmlTags(value).trim().slice(0, maxLength);
+}
+
+async function checkRateLimit(email) {
+  const cutoff = new Date(Date.now() - RATE_LIMIT_MINUTES * 60 * 1000);
+  const snapshot = await firestore
+    .collection('contact-submissions')
+    .where('email', '==', email)
+    .where('submittedAt', '>=', cutoff.toISOString())
+    .limit(1)
+    .get();
+  return !snapshot.empty;
+}
+
+function getGmailAuth() {
+  const credentials = require('./service-account-key.json');
+  return new google.auth.JWT({
     email: credentials.client_email,
     key: credentials.private_key,
     scopes: ['https://www.googleapis.com/auth/gmail.send'],
-    subject: SENDER_EMAIL // Impersonate this user
+    subject: SENDER_EMAIL
   });
+}
 
-  const gmail = google.gmail({ version: 'v1', auth });
+function encodeEmail(rawEmail) {
+  return Buffer.from(rawEmail)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
 
-  // Build the email
+async function sendNotificationEmail(gmail, formData) {
   const subject = formData.subject
     ? `Contact Form: ${formData.subject}`
     : `Contact Form Submission from ${formData.firstName} ${formData.lastName}`;
@@ -47,7 +87,6 @@ ${formData.message}
 Submitted at: ${new Date().toLocaleString('en-US', { timeZone: 'America/Chicago' })}
   `.trim();
 
-  // Create the email in RFC 2822 format
   const emailLines = [
     `From: ${SENDER_EMAIL}`,
     `To: ${RECIPIENT_EMAIL}`,
@@ -58,22 +97,71 @@ Submitted at: ${new Date().toLocaleString('en-US', { timeZone: 'America/Chicago'
     emailBody
   ];
 
-  const email = emailLines.join('\r\n');
-
-  // Encode to base64url
-  const encodedEmail = Buffer.from(email)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-
-  // Send the email
   await gmail.users.messages.send({
     userId: 'me',
-    requestBody: {
-      raw: encodedEmail
-    }
+    requestBody: { raw: encodeEmail(emailLines.join('\r\n')) }
   });
+}
+
+async function sendAutoReply(gmail, formData) {
+  const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background-color:#f5f8f7;font-family:'Helvetica Neue',Arial,sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f5f8f7;padding:40px 20px;">
+    <tr><td align="center">
+      <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="background-color:#ffffff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+        <!-- Header -->
+        <tr><td style="background-color:#1a2744;padding:32px 40px;text-align:center;">
+          <img src="https://www.confluencepointconsulting.com/logo-light.png" alt="Confluence Point Consulting" width="60" height="60" style="display:block;margin:0 auto 12px;">
+          <div style="color:#ffffff;font-size:20px;font-weight:600;letter-spacing:0.5px;">Confluence Point Consulting</div>
+        </td></tr>
+        <!-- Body -->
+        <tr><td style="padding:40px;">
+          <p style="color:#2c2c2c;font-size:16px;line-height:1.7;margin:0 0 20px;">Hi ${formData.firstName},</p>
+          <p style="color:#2c2c2c;font-size:16px;line-height:1.7;margin:0 0 20px;">Thank you for connecting with us! We're excited to learn more about your work and how we might help. Expect to hear from us shortly!</p>
+          <p style="color:#2c2c2c;font-size:16px;line-height:1.7;margin:0;">Warm regards,</p>
+          <p style="color:#2c2c2c;font-size:16px;line-height:1.7;margin:4px 0 0;font-weight:600;">Scott Shirey</p>
+          <p style="color:#6b6b6b;font-size:14px;line-height:1.5;margin:2px 0 0;">Managing Partner, Confluence Point Consulting</p>
+        </td></tr>
+        <!-- Divider -->
+        <tr><td style="padding:0 40px;"><div style="height:1px;background-color:#e8eded;"></div></td></tr>
+        <!-- Footer -->
+        <tr><td style="padding:24px 40px;text-align:center;">
+          <a href="https://www.confluencepointconsulting.com" style="color:#2dbf90;font-size:13px;text-decoration:none;">confluencepointconsulting.com</a>
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>`.trim();
+
+  const emailLines = [
+    `From: Confluence Point Consulting <${SENDER_EMAIL}>`,
+    `To: ${formData.email}`,
+    `Subject: Thank you for reaching out!`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/html; charset=utf-8',
+    '',
+    htmlBody
+  ];
+
+  await gmail.users.messages.send({
+    userId: 'me',
+    requestBody: { raw: encodeEmail(emailLines.join('\r\n')) }
+  });
+}
+
+async function sendEmails(formData) {
+  const auth = getGmailAuth();
+  const gmail = google.gmail({ version: 'v1', auth });
+
+  // Send notification to Scott
+  await sendNotificationEmail(gmail, formData);
+
+  // Send branded auto-reply to the submitter
+  await sendAutoReply(gmail, formData);
 }
 
 async function insertIntoBigQuery(submission) {
@@ -119,10 +207,34 @@ functions.http('contactForm', async (req, res) => {
   }
 
   try {
-    const { firstName, lastName, email, subject, message } = req.body;
+    // Honeypot check — if the hidden field is filled, silently reject
+    if (req.body.company) {
+      // Return success to not tip off bots
+      res.status(200).json({ success: true, message: 'Message sent successfully' });
+      return;
+    }
+
+    // Sanitize and validate inputs
+    const firstName = sanitizeField(req.body.firstName, FIELD_LIMITS.firstName);
+    const lastName = sanitizeField(req.body.lastName, FIELD_LIMITS.lastName);
+    const email = sanitizeField(req.body.email, FIELD_LIMITS.email);
+    const subject = sanitizeField(req.body.subject || '', FIELD_LIMITS.subject);
+    const message = sanitizeField(req.body.message, FIELD_LIMITS.message);
 
     if (!firstName || !lastName || !email || !message) {
       res.status(400).json({ error: 'Missing required fields' });
+      return;
+    }
+
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Invalid email address' });
+      return;
+    }
+
+    // Rate limit check
+    const isRateLimited = await checkRateLimit(email);
+    if (isRateLimited) {
+      res.status(429).json({ error: 'Please wait a few minutes before submitting again.' });
       return;
     }
 
@@ -131,7 +243,7 @@ functions.http('contactForm', async (req, res) => {
       firstName,
       lastName,
       email,
-      subject: subject || '',
+      subject,
       message,
       submittedAt: new Date().toISOString(),
       read: false,
@@ -141,14 +253,14 @@ functions.http('contactForm', async (req, res) => {
     const docRef = await firestore.collection('contact-submissions').add(submission);
     submission.id = docRef.id;
 
-    // Send email notification
+    // Send notification to Scott + auto-reply to submitter
     try {
-      await sendEmail({ firstName, lastName, email, subject, message });
+      await sendEmails({ firstName, lastName, email, subject, message });
       await docRef.update({ emailSent: true });
       submission.emailSent = true;
-      console.log('Email sent successfully for submission:', docRef.id);
+      console.log('Emails sent successfully for submission:', docRef.id);
     } catch (emailError) {
-      console.error('Failed to send email:', emailError.message);
+      console.error('Failed to send emails:', emailError.message);
     }
 
     // Insert into BigQuery
